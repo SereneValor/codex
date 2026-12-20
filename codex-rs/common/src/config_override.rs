@@ -5,7 +5,7 @@
 //! of `-c key=value` (or `--config key=value`) will be collected as a raw
 //! string. Helper methods are provided to convert the raw strings into
 //! key/value pairs as well as to apply them onto a mutable
-//! `serde_json::Value` representing the configuration tree.
+//! `toml::Value` representing the configuration tree.
 
 use clap::ArgAction;
 use clap::Parser;
@@ -19,8 +19,8 @@ use toml::Value;
 pub struct CliConfigOverrides {
     /// Override a configuration value that would otherwise be loaded from
     /// `~/.codex/config.toml`. Use a dotted path (`foo.bar.baz`) to override
-    /// nested values. The `value` portion is parsed as JSON. If it fails to
-    /// parse as JSON, the raw string is used as a literal.
+    /// nested values. The `value` portion is parsed as TOML. If it fails to
+    /// parse as TOML, the raw string is used as a literal.
     ///
     /// Examples:
     ///   - `-c model="o4-mini"`
@@ -38,7 +38,7 @@ pub struct CliConfigOverrides {
 
 impl CliConfigOverrides {
     /// Parse the raw strings captured from the CLI into a list of `(path,
-    /// value)` tuples where `value` is a `serde_json::Value`.
+    /// value)` tuples where `value` is a `toml::Value`.
     pub fn parse_overrides(&self) -> Result<Vec<(String, Value)>, String> {
         self.raw_overrides
             .iter()
@@ -56,10 +56,14 @@ impl CliConfigOverrides {
                     .trim();
 
                 if key.is_empty() {
-                    return Err(format!("Empty key in override: {s}"));
+                    return Err("Empty key in override".to_string());
                 }
 
-                // Attempt to parse as JSON. If that fails, treat it as a raw
+                if key.split('.').any(|segment| segment.trim().is_empty()) {
+                    return Err(format!("Empty path segment in override key: {key}"));
+                }
+
+                // Attempt to parse as TOML. If that fails, treat it as a raw
                 // string. This allows convenient usage such as
                 // `-c model=o4-mini` without the quotes.
                 let value: Value = match parse_toml_value(value_str) {
@@ -141,6 +145,30 @@ fn parse_toml_value(raw: &str) -> Result<Value, toml::de::Error> {
 #[allow(clippy::expect_used, clippy::unwrap_used)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rejects_empty_segments_before_mutating_config() {
+        for invalid in [".model", "profile.", "a..b", "a. .b"] {
+            let cli = CliConfigOverrides {
+                raw_overrides: vec!["model=first".to_string(), format!("{invalid}=secret")],
+            };
+            let mut target = Value::Table(toml::Table::new());
+            let original = target.clone();
+            let error = cli.apply_on_value(&mut target).unwrap_err();
+            assert!(!error.contains("secret"));
+            assert_eq!(target, original);
+        }
+    }
+
+    #[test]
+    fn preserves_equals_in_nested_string_values() {
+        let cli = CliConfigOverrides {
+            raw_overrides: vec!["profile.label=a=b".to_string()],
+        };
+        let mut target = Value::Table(toml::Table::new());
+        cli.apply_on_value(&mut target).unwrap();
+        assert_eq!(target["profile"]["label"].as_str(), Some("a=b"));
+    }
 
     #[test]
     fn parses_basic_scalar() {
